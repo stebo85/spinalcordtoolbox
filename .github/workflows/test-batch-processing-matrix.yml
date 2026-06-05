@@ -1,0 +1,145 @@
+name: batch tutorial matrix
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+  pull_request:
+
+jobs:
+  parse-and-generate:
+    runs-on: ubuntu-latest
+    outputs:
+      sections: ${{ steps.split.outputs.sections }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run parser to split batch_single_subject.sh
+        id: split
+        run: |
+          python3 .github/workflows/scripts/split_batch_single_subject.py batch_single_subject.sh --out scripts/batch_single_subject
+          # GHA matrix requires {"include": [...]} format
+          JSON=$(jq -c '{include: .}' scripts/batch_single_subject/sections.json)
+          echo "sections=$JSON" >> $GITHUB_OUTPUT
+
+      - name: Upload mini-scripts artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mini-scripts
+          path: scripts/batch_single_subject/
+
+  # Install SCT once and save to cache so that the 20+ matrix jobs can reuse it
+  # without reinstalling. The cache key is derived from the files that affect the
+  # installed environment; a change to any of them triggers a fresh install.
+  #
+  # NOTE: GitHub's default cache limit is 10 GB per repository. The conda
+  # environment created by install_sct (PyTorch, MONAI, nnUNetV2, …) can be
+  # 4–6 GB. Keep an eye on cache usage if other caches are also in use.
+  install-sct:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Restore cached SCT installation
+        id: cache-sct
+        uses: actions/cache@v4
+        with:
+          path: |
+            python/
+            bin/
+            data/
+          key: sct-${{ runner.os }}-${{ hashFiles('requirements.txt', 'setup.cfg', 'setup.py', 'install_sct') }}
+
+      - name: Install SCT
+        # Only run when the cache was not restored (first run or dependency change)
+        if: steps.cache-sct.outputs.cache-hit != 'true'
+        run: ./install_sct -y
+
+  run-section:
+    needs: [parse-and-generate, install-sct]
+    runs-on: ubuntu-latest
+    strategy:
+      matrix: ${{ fromJSON(needs.parse-and-generate.outputs.sections) }}
+      fail-fast: false
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Restore cached SCT installation
+        id: cache-sct
+        uses: actions/cache@v4
+        with:
+          path: |
+            python/
+            bin/
+            data/
+          key: sct-${{ runner.os }}-${{ hashFiles('requirements.txt', 'setup.cfg', 'setup.py', 'install_sct') }}
+
+      - name: Install SCT (cache miss fallback)
+        # Guard against evicted cache entries; the install-sct job guarantees a
+        # warm cache under normal conditions, but we handle the edge case here.
+        if: steps.cache-sct.outputs.cache-hit != 'true'
+        run: ./install_sct -y
+
+      - name: Set up SCT environment variables
+        # We know the workspace path is always $GITHUB_WORKSPACE on GHA runners,
+        # so we can set these explicitly instead of parsing ~/.bashrc.
+        run: |
+          echo "SCT_DIR=$GITHUB_WORKSPACE" >> $GITHUB_ENV
+          echo "$GITHUB_WORKSPACE/bin" >> $GITHUB_PATH
+
+      - name: Download mini-scripts artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: mini-scripts
+          path: scripts/batch_single_subject
+
+      - name: Download dataset and set DATA_DIR
+        run: |
+          echo "Section: ${{ matrix.name }}"
+          echo "Dataset: ${{ matrix.dataset }}"
+          # Derive the release base URL from the sct_tutorial_data extlinks entry in
+          # conf.py so this step automatically stays in sync with the release tag.
+          BASE_URL=$(python3 -c "import re, sys; m = re.search(r\"'sct_tutorial_data':\\s*\\('([^']+)'\", open('documentation/source/conf.py').read()); print(m.group(1).replace('%s', ''))")
+          echo "Downloading from: ${BASE_URL}${{ matrix.dataset }}.zip"
+          curl -fsSL -o "${{ matrix.dataset }}.zip" "${BASE_URL}${{ matrix.dataset }}.zip"
+          mkdir -p "$SCT_DIR/data"
+          unzip -q "${{ matrix.dataset }}.zip" -d "$SCT_DIR/data/"
+          # Determine the actual top-level folder the zip extracted (may differ from dataset name)
+          EXTRACT_DIR=$(unzip -Z1 "${{ matrix.dataset }}.zip" | head -1 | sed 's|/.*||')
+          echo "Zip extracted top-level dir: $EXTRACT_DIR"
+          # Show the tree so path issues are visible in CI logs
+          find "$SCT_DIR/data/$EXTRACT_DIR" -maxdepth 3 | sort | head -60
+          DATA_DIR="$SCT_DIR/data/$EXTRACT_DIR/data"
+          echo "DATA_DIR=$DATA_DIR" >> $GITHUB_ENV
+
+      - name: Run mini-script
+        working-directory: ${{ env.DATA_DIR }}
+        run: |
+          bash -x "$GITHUB_WORKSPACE/scripts/batch_single_subject/${{ matrix.file }}"
+
+      - name: Upload CSV artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: csvs-${{ matrix.file }}
+          path: ${{ env.DATA_DIR }}/**/*.csv
+
+  collect-and-validate:
+    needs: run-section
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download all CSV artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: collected-csvs
+
+      - name: List collected CSVs
+        run: |
+          echo "Artifacts downloaded to: collected-csvs"
+          find collected-csvs -type f -name '*.csv' -print || true
+
+      - name: Run final validation (placeholder)
+        run: |
+          echo "Run your final metric-checking scripts here to validate collected CSV outputs."
